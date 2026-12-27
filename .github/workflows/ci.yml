@@ -2,6 +2,9 @@ name: CI
 on:
   push:
   pull_request:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 env:
@@ -15,18 +18,10 @@ jobs:
       - uses: actions/checkout@v4
       - run: cmake -S . -B build -DSANITIZE=ON && cmake --build build -j4
       - run: tests/run_mac.sh build
-      - name: Prepare volumes for the Windows job
-        run: |
-          mkdir fixtures
-          for k in image disk; do tests/make_image.sh fixtures/$k.img 262145 mbr -s -J -v Test; tests/mac_fixture.sh fixtures/$k.img; done
-          tests/fsck.sh fixtures/*.img
-      - uses: actions/upload-artifact@v4
-        with: { name: fixtures, path: fixtures, retention-days: 3 }
-  windows:
-    name: Windows ${{ matrix.arch }}
-    needs: core
+  build:
+    name: Build for Windows ${{ matrix.arch }}
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix: { arch: [x64, ARM64] }
@@ -40,19 +35,35 @@ jobs:
           if ($s.Status -ne 'Valid') { throw "bad signature: $($s.Status)" }
           $p = Start-Process msiexec -ArgumentList '/i winfsp.msi /qn ADDLOCAL=ALL' -Wait -PassThru
           if ($p.ExitCode) { throw "installer failed: $($p.ExitCode)" }
-      - run: cmake -S . -B build -A ${{ matrix.arch }} && cmake --build build --config Release -j4
+      - run: cmake -S . -B build -A ${{ matrix.arch }}
+      - run: cmake --build build --config Release -j4
       - uses: actions/upload-artifact@v4
         with: { name: "hfsplus-${{ matrix.arch }}", path: build/Release/hfsplus.exe }
+  windows:
+    name: Use it on Windows (${{ matrix.how }})
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix: { how: [image, disk] }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install WinFsp
+        shell: pwsh
+        run: |
+          Invoke-WebRequest $env:WINFSP_URL -OutFile winfsp.msi
+          $s = Get-AuthenticodeSignature winfsp.msi
+          if ($s.Status -ne 'Valid') { throw "bad signature: $($s.Status)" }
+          $p = Start-Process msiexec -ArgumentList '/i winfsp.msi /qn ADDLOCAL=ALL' -Wait -PassThru
+          if ($p.ExitCode) { throw "installer failed: $($p.ExitCode)" }
       - uses: actions/download-artifact@v4
-        if: matrix.arch == 'x64'
-        with: { name: fixtures, path: fixtures }
-      - if: matrix.arch == 'x64'
-        run: python tests/windows_test.py build/Release/hfsplus.exe fixtures/image.img fixtures/image.txt image
-      - if: matrix.arch == 'x64'
-        run: python tests/windows_test.py build/Release/hfsplus.exe fixtures/disk.img fixtures/disk.txt disk
+        with: { name: hfsplus-x64, path: bin }
+      - name: Unpack the Mac-made volume
+        run: python -c "import gzip,os,shutil; os.mkdir('fixtures'); shutil.copyfileobj(gzip.open('tests/fixture.img.gz'), open('fixtures/${{ matrix.how }}.img','wb'))"
+      - run: python tests/windows_test.py bin/hfsplus.exe fixtures/${{ matrix.how }}.img fixtures/${{ matrix.how }}.txt ${{ matrix.how }}
       - uses: actions/upload-artifact@v4
-        if: matrix.arch == 'x64'
-        with: { name: from-windows, path: "fixtures/*.*", retention-days: 3 }
+        with: { name: "from-windows-${{ matrix.how }}", path: "fixtures/${{ matrix.how }}.*", retention-days: 3 }
   verify:
     name: macOS checks what Windows wrote
     needs: windows
@@ -61,6 +72,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { name: from-windows, path: fixtures }
+        with: { pattern: from-windows-*, merge-multiple: true, path: fixtures }
       - run: tests/fsck.sh fixtures/image.img fixtures/disk.img
       - run: for k in image disk; do python3 -I tests/check_mac.py fixtures/$k.img fixtures/$k.txt; done

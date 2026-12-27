@@ -49,7 +49,7 @@ A disk is mounted read-only if it was left damaged, is locked, or was not ejecte
 Each push runs this on GitHub:
 
 1. **macOS:** random operations are checked against a model, against Apple's `fsck_hfs`, and by mounting the result on macOS. Power loss is simulated at random moments, with recovery done both by this driver and by macOS. Metadata is also damaged at random to look for crashes.
-2. **Windows:** a Mac-made volume is mounted as an image and as an attached disk, then used with normal programs, robocopy, git and many threads.
+2. **Windows:** a Mac-made volume (`tests/fixture.img.gz`, from `make_image.sh` and `mac_fixture.sh`) is mounted as an image and as an attached disk, then used with normal programs, robocopy, git and many threads.
 3. **macOS again:** `fsck_hfs` and a full comparison check what Windows wrote.
 
 Run the macOS part yourself; it only touches images it creates:

@@ -23,7 +23,11 @@ public:
             fail(Err::Io, e);
         }
         size_ = u64(len.Length.QuadPart);
-        sector_ = geo.Geometry.BytesPerSector;
+        sector_ = physical_ = geo.Geometry.BytesPerSector;
+        STORAGE_PROPERTY_QUERY q{};
+        q.PropertyId = StorageAccessAlignmentProperty;
+        STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR a{};
+        if (control(IOCTL_STORAGE_QUERY_PROPERTY, &a, sizeof a, &q, sizeof q) && a.BytesPerPhysicalSector >= sector_) physical_ = a.BytesPerPhysicalSector;
     }
     ~RawDisk() override {
         for (HANDLE v : locked_) CloseHandle(v);
@@ -43,6 +47,7 @@ public:
         return e == std::wstring::npos ? L"disk" : s.substr(0, e + 1);
     }
     u64 size() const override { return size_; }
+    u32 physicalSector() const override { return physical_; }
     void read(u64 off, void* buf, size_t len) override { io(off, buf, len, false); }
     void write(u64 off, const void* buf, size_t len) override { io(off, const_cast<void*>(buf), len, true); }
     void flush() override { if (!FlushFileBuffers(h_)) fail(Err::Io, lastError("flushing the disk failed")); }
@@ -110,7 +115,7 @@ private:
     }
     HANDLE h_;
     u64 size_ = 0;
-    u32 sector_ = 512;
+    u32 sector_ = 512, physical_ = 512;
     std::vector<HANDLE> locked_;
 };
 }  // namespace

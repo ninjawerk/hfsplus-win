@@ -139,6 +139,32 @@ void Journal::replay(const std::function<void(u64, const u8*, u32)>& sink) {
     if (last > seq_ || seq_ - last > 0x80000000u) seq_ = last;
 }
 
+u32 Journal::lastBlockSize(u64 off) {
+    // Finished transactions lie just before start_. Look backwards from there, but not for ever.
+    const u64 usable = size_ - hdrSize_, window = std::min<u64>(1 << 20, usable - listSize_);
+    Bytes buf(size_t(window + listSize_));
+    for (u64 back = window; back <= std::min<u64>(usable - listSize_, 32u << 20); back += window) {
+        u64 pos = start_ - hdrSize_ >= back ? start_ - back : start_ + usable - back;
+        ringRead(pos, buf.data(), buf.size());
+        for (u64 at = window; at; ) {
+            at -= 512;
+            u8 h[kListSum];
+            std::memcpy(h, buf.data() + at, sizeof h);
+            u32 maxBlocks = g16(h), num = g16(h + 2), sum = g32(h + 8);
+            if (num < 2 || num > maxBlocks || (u64(num) + 1) * 16 > listSize_) continue;
+            p32(h + 8, 0);
+            if (checksum(h, kListSum) != sum) continue;
+            for (u32 i = 1; i < num; i++) {
+                const u8* e = buf.data() + at + 16 + 16 * i;
+                u64 bnum = g64(e);
+                u32 len = g32(e + 8);
+                if (bnum <= off / hdrSize_ && len >= 512 && len <= 65536 && off - bnum * hdrSize_ < len) return len;
+            }
+        }
+    }
+    return 0;
+}
+
 u64 Journal::capacity() const {
     u64 usable = size_ - hdrSize_;
     u64 perList = std::min<u64>({listSize_ / 16 - 2, size_ / hdrSize_ - 1, 65534});

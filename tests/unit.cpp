@@ -11,6 +11,15 @@ struct Mem : Device {
     void write(u64 o, const void* b, size_t n) override { std::memcpy(d.data() + o, b, n); }
     void flush() override {}
 };
+// Loses power as soon as a transaction is safely in the journal: none of it reached its place yet.
+struct Cut : Device {
+    std::shared_ptr<Mem> m;
+    int left = -1;   // flushes until the cut; negative means never
+    u64 size() const override { return m->size(); }
+    void read(u64 o, void* b, size_t n) override { m->read(o, b, n); }
+    void write(u64 o, const void* b, size_t n) override { if (left) m->write(o, b, n); }
+    void flush() override { if (left > 0) left--; }
+};
 template <class F> bool fails(Err want, F&& f) { try { f(); } catch (const Error& e) { return e.code == want; } return false; }
 static void put(Volume& v, std::u16string_view name, const char* text) {
     auto h = v.open(v.create(kRootId, name, false));
@@ -79,5 +88,26 @@ int main(int, char** a) {
     v.unmount();
     CHECK(fails(Err::Io, [&] { v.create(kRootId, u"late", false); }));
     std::ofstream(a[2], std::ios::binary).write(reinterpret_cast<char*>(m->d.data()), std::streamsize(m->d.size()));
+    {
+        auto cut = std::make_shared<Cut>();
+        cut->m = m;
+        auto before = m->d;
+        {
+            Volume w(std::make_shared<SliceDevice>(cut, part.offset, part.size), {});
+            put(w, u"first", "1");
+            w.sync();
+            for (int i = 0; i < 40; i++) put(w, u"cut" + utf16(std::to_string(i)), "x");
+            cut->left = 3;   // body, block list, journal header
+            try { w.sync(); w.unmount(); } catch (const Error&) {}
+        }
+        auto image = m->d;
+        Volume r(dev, {});
+        CHECK(r.replayed());
+        for (int i = 0; i < 40; i++) CHECK(r.lookup(kRootId, u"cut" + utf16(std::to_string(i))));
+        r.verifyTrees();
+        r.unmount();
+        // For macOS to recover by itself.
+        std::ofstream(a[3], std::ios::binary).write(reinterpret_cast<char*>(image.data()), std::streamsize(image.size()));
+    }
     std::cout << "unit tests passed\n";
 }

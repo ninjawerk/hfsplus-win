@@ -162,6 +162,7 @@ private:
     BTree extents_, catalog_, attributes_;
     Fork bitmap_;
     u8 vh_[512];
+    u32 headerBlock_ = 512;   // size of the block in which macOS reads and logs the volume header
     u8 onDisk_[512];           // the header as last seen on the disk, to notice changes made elsewhere
     u32 blockSize_ = 0, totalBlocks_ = 0, freeBlocks_ = 0;
     u64 altOffset_ = 0;

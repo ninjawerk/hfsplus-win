@@ -11,6 +11,7 @@ public:
     virtual void read(u64 off, void* buf, size_t len) = 0;
     virtual void write(u64 off, const void* buf, size_t len) = 0;
     virtual void flush() = 0;  // must not return until earlier writes are durable
+    virtual u32 physicalSector() const { return 512; }
 };
 using DevicePtr = std::shared_ptr<Device>;
 
@@ -25,6 +26,7 @@ public:
     void read(u64 off, void* buf, size_t len) override;
     void write(u64 off, const void* buf, size_t len) override;
     void flush() override { base_->flush(); }
+    u32 physicalSector() const override { return base_->physicalSector(); }
 private:
     void check(u64 off, size_t len) const;
     DevicePtr base_;
@@ -39,6 +41,7 @@ public:
     void read(u64 off, void* buf, size_t len) override;
     void write(u64 off, const void* buf, size_t len) override;
     void flush() override { base_->flush(); }
+    u32 physicalSector() const override { return base_->physicalSector(); }
 private:
     DevicePtr base_;
     u32 sector_;

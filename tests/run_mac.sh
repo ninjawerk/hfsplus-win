@@ -15,8 +15,9 @@ stress(){ out=$1 img=$2 s=$3 ops=$4; shift 4
 crash(){ out=$1 img=$2 s=$3 ops=$4 n=$5; shift 5; mkdir "$T/$out"
   "$B/stress" "$T/$img.img" "$T/$out.out" "$s" "$ops" --crash "$n" "$T/$out" "$@" && tests/fsck.sh "$T/$out"/fixed*.img || return 1
   for k in 0 1 2; do python3 -I tests/check_mac.py "$T/$out/raw$k.img" && tests/fsck.sh "$T/$out/raw$k.img" || return 1; done; }
-unit(){ "$B/unit" "$T/mbr.img" "$T/unit.out" && tests/fsck.sh "$T/unit.out"; }
-( t unit unit; t mixed-mbr stress m1 mbr $((seed+1)) 900; t names-ci stress n1 ci $((seed+2)) 400 --mode names ) &
+unit(){ "$B/unit" "$T/$1.img" "$T/unit-$1.out" "$T/cut-$1.out" && tests/fsck.sh "$T/unit-$1.out" &&
+  python3 -I tests/check_mac.py "$T/cut-$1.out" && tests/fsck.sh "$T/cut-$1.out" && echo "unit tests and recovery by macOS passed"; }
+( t unit-mbr unit mbr; t unit-512 unit b512; t unit-ci unit ci; t unit-16k unit b16k; t mixed-mbr stress m1 mbr $((seed+1)) 900; t names-ci stress n1 ci $((seed+2)) 400 --mode names ) &
 ( t mixed-ci stress m2 ci $((seed+3)) 900; t mixed-plain stress m3 plain $((seed+4)) 500 ) &
 ( t mixed-512 stress m4 b512 $((seed+5)) 400; t frag-cs stress f1 cs $((seed+6)) 60 --mode frag; t mixed-16k stress m5 b16k $((seed+7)) 500 ) &
 ( t crash-mbr crash c1 mbr $((seed+8)) 400 8; t crash-512 crash c2 b512 $((seed+9)) 250 6 ) & wait

@@ -132,6 +132,15 @@ Volume::Volume(DevicePtr dev, Options opt)
     };
     privateFiles_ = hiddenFolder(kPrivateFiles);
     privateDirs_ = hiddenFolder(kPrivateDirs);
+    if (journal_ && !readOnly_) {
+        // macOS reads the header before it replays the journal, and again after. It only notices
+        // the replayed copy if that was logged as the same block that it reads: one physical
+        // sector. Its own older transactions show which size that is.
+        u32 n = journal_->lastBlockSize(1024);
+        if (!n) n = dev_->physicalSector();
+        if (n > blockSize_ || n > cache_->unit() || (n & (n - 1))) n = 512;
+        headerBlock_ = std::max(n, journal_->unit());
+    }
     dev_->read(1024, onDisk_, 512);
     mounted_ = true;
 }
@@ -266,7 +275,12 @@ void Volume::commit() {
         if (journal_) {
             std::vector<Journal::Block> blocks;
             blocks.reserve(dirty.size());
-            for (auto& d : dirty) blocks.push_back({d.off, d.data, d.len});
+            for (auto& d : dirty) {
+                u64 at = 1024 / headerBlock_ * headerBlock_;
+                // Nothing else in the header's allocation block is ever used.
+                if (d.off <= at && 1024 < d.off + d.len && headerBlock_ < d.len) blocks.push_back({at, d.data + (at - d.off), headerBlock_});
+                else blocks.push_back({d.off, d.data, d.len});
+            }
             journal_->append(blocks);   // also makes file data durable, before the metadata that refers to it
         } else {
             dev_->flush();

@@ -462,18 +462,33 @@ std::u16string properPath(Fs& f, std::u16string_view p) {
         out += e ? e->shown : toWindows(toDisk(part));
         a = b + 1;
     }
-    std::lock_guard l(f.useLock);
-    auto it = f.uses.find(last);
-    return it == f.uses.end() ? out : it->second.path;
+    std::u16string used;
+    {
+        std::lock_guard l(f.useLock);
+        if (auto it = f.uses.find(last); it != f.uses.end()) used = it->second.path;
+    }
+    if (!used.empty() && !sameForWindows(used, out)) {
+        NTSTATUS st;   // follow it only if it still leads to the same file
+        auto r = resolve(f, reinterpret_cast<PCWSTR>(used.c_str()), st);
+        if (r && r->e.info.id == last) return used;
+    }
+    return out;
 }
 // Runs before WinFsp's own handling of every open and create. A name written with other but
 // equivalent accents is answered with a link to the proper one, so each file has one identity.
 NTSTATUS redirectSpelling(FSP_FILE_SYSTEM* F, FSP_FSCTL_TRANSACT_REQ* q, FSP_FSCTL_TRANSACT_RSP* a) {
     auto asked = view(reinterpret_cast<PCWSTR>(q->Buffer));
     bool plain = std::all_of(asked.begin(), asked.end(), [](char16_t c) { return c < 0x80; });
-    if (!plain && !q->Req.Create.OpenTargetDirectory && !q->Req.Create.NamedStream) {
+    if (!plain && !q->Req.Create.NamedStream) {
         std::u16string proper;
-        NTSTATUS st = guard([&] { proper = properPath(fs(F), asked); return STATUS_SUCCESS; });
+        NTSTATUS st = guard([&] {
+            if (q->Req.Create.OpenTargetDirectory) {   // a rename; its new name is taken as it is
+                size_t s = asked.rfind(u'\\');
+                proper = properPath(fs(F), asked.substr(0, s));
+                proper += asked.substr(s);
+            } else proper = properPath(fs(F), asked);
+            return STATUS_SUCCESS;
+        });
         size_t n = proper.size() * 2, head = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer);
         if (NT_SUCCESS(st) && n && n <= FSP_FSCTL_TRANSACT_PATH_SIZEMAX && !sameForWindows(proper, asked)) {
             auto* d = reinterpret_cast<REPARSE_DATA_BUFFER*>(a->Buffer);

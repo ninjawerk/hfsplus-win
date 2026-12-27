@@ -5,7 +5,7 @@ Lets macOS mount the image (replaying its journal if needed) and, given a manife
 stress test, compares every name, size and byte. Without one it only proves the volume mounts
 and reads back completely.
 """
-import hashlib, os, subprocess, sys, tempfile
+import hashlib, os, stat, subprocess, sys, tempfile
 img, manifest = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None
 mnt = tempfile.mkdtemp()
 args = ['hdiutil', 'attach', '-nobrowse', '-noverify', '-mountpoint', mnt, '-imagekey', 'diskimage-class=CRawDiskImage', img]
@@ -52,11 +52,10 @@ try:
                 for c in data: x = ((x ^ c) * 1099511628211) & M
                 if x != h: err.append(f'contents {path}')
     else:
-        for d, ds, fs in os.walk(root, onerror=lambda e: err.append(str(e)) if os.fsencode(e.filename).split(b'/')[-1] not in SYSTEM else None):
+        for d, ds, fs, fd in os.fwalk(root, onerror=lambda e: err.append(str(e)) if os.fsencode(e.filename).split(b'/')[-1] not in SYSTEM else None):
             for n in fs:
-                f = os.path.join(d, n)
-                if os.path.islink(f) or (d == root and n in SYSTEM): continue
-                open(f, 'rb').read()
+                if (d == root and n in SYSTEM) or stat.S_ISLNK(os.lstat(n, dir_fd=fd).st_mode): continue
+                with open(os.open(n, os.O_RDONLY, dir_fd=fd), 'rb') as f: f.read()
 finally:
     subprocess.run(['hdiutil', 'detach', mnt, '-quiet']).returncode and subprocess.run(['hdiutil', 'detach', mnt, '-force', '-quiet'])
     os.rmdir(mnt)

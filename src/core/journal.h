@@ -14,6 +14,11 @@ public:
     void replay(const std::function<void(u64 off, const u8* data, u32 len)>& sink);
     // Logs the blocks as one transaction. When this returns the transaction is durable.
     void append(const std::vector<Block>& blocks);
+    // The size of the block that covers a disk offset in the newest old transaction that has one,
+    // or 0. This shows which block size macOS uses for it.
+    u32 lastBlockSize(u64 off);
+    // The unit that logged blocks must be aligned to.
+    u32 unit() const { return hdrSize_; }
     // Marks everything logged so far as applied.
     void checkpoint();
     // Largest total of block bytes that is accepted by append().

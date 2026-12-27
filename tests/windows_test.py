@@ -92,6 +92,9 @@ def names():
     os.mkdir(R + 'win\\de\u0301p'); put('win\\d\u00e9p\\in.txt', b'inside'); assert get('win\\de\u0301p\\in.txt') == b'inside'
     os.rename(R + 'win\\d\u00e9p\\in.txt', R + 'win\\de\u0301p\\e\u0301.txt'); want['win\\d\u00e9p\\\u00e9.txt'] = want.pop('win\\d\u00e9p\\in.txt')
     assert get('win\\d\u00e9p\\\u00e9.txt') == b'inside'
+    os.rename(R + 'win\\d\u00e9p', R + 'win\\o\u0301'); want['win\\\u00f3\\\u00e9.txt'] = want.pop('win\\d\u00e9p\\\u00e9.txt')
+    assert get('win\\\u00f3\\\u00e9.txt') == get('win\\o\u0301\\\u00e9.txt') == b'inside'
+    with open(R + 'mac\\hard1', 'rb') as x, open(R + 'mac\\hard2', 'rb') as y: assert x.read() == y.read() == b'shared contents'
     # As unzipping an archive made on a Mac does
     with open(R + 'win\\re\u0301sume\u0301.txt', 'wb') as f: f.write(b'decomposed')
     os.utime(R + 'win\\re\u0301sume\u0301.txt', (1400000000, 1400000000))

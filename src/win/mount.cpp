@@ -17,15 +17,15 @@ struct Fs {
     PSECURITY_DESCRIPTOR sd = nullptr;
     ULONG sdSize = 0;
     std::u16string label;
-    // Open files, by ID, with the spelling they were opened under (empty for the usual one).
-    struct Use { std::u16string alias; int count = 0; };
+    // Open files, by ID, with the path WinFsp knows them by.
+    struct Use { std::u16string path; int count = 0; };
     std::mutex useLock;
     std::condition_variable useDone;
     std::unordered_map<u32, Use> uses;
 };
 struct Handle {
     NodePtr node;
-    u32 useId = 0;             // key into Fs::uses, 0 for folders
+    u32 useId = 0;             // key into Fs::uses, 0 for folders and hard links
     PVOID dirBuffer = nullptr;
 };
 Fs& fs(FSP_FILE_SYSTEM* f) { return *static_cast<Fs*>(f->UserContext); }
@@ -171,28 +171,26 @@ void splitPath(PCWSTR path, std::wstring& parent, std::u16string& name) {
 bool sameForWindows(std::u16string_view a, std::u16string_view b) {
     return CompareStringOrdinal(reinterpret_cast<PCWSTR>(a.data()), int(a.size()), reinterpret_cast<PCWSTR>(b.data()), int(b.size()), TRUE) == CSTR_EQUAL;
 }
-// Tells WinFsp the proper spelling of an opened path. WinFsp identifies files by that name and
-// only lets it differ in case from the request, but HFS+ also treats composed and decomposed
-// accents as equal. redirectSpelling() sends such requests to the proper name, so this handles
-// only what it cannot see, such as a file renamed to another spelling while open. Windows would
-// cache the file separately under each name, so it may only be open under one of them at a time.
+// Tells WinFsp the proper spelling of an opened path. WinFsp identifies and caches files by that
+// name, and only lets it differ in case from the request, but HFS+ also treats composed and
+// decomposed accents as equal. redirectSpelling() sends requests to the name already in use, so a
+// conflict here is rare. Refusing it keeps Windows from caching one file twice.
 NTSTATUS identify(Fs& f, Handle& h, const Entry& e, const std::u16string& proper, PCWSTR requested, FSP_FSCTL_FILE_INFO* info) {
-    std::u16string asked(view(requested)), alias;
-    if (!sameForWindows(proper, asked)) alias = asked;
-    if (e.info.kind != Kind::Folder) {
+    std::u16string asked(view(requested));
+    const std::u16string& name = sameForWindows(proper, asked) ? proper : asked;
+    if (e.info.kind != Kind::Folder && !e.info.hardLink) {
         std::unique_lock l(f.useLock);
         // Windows closes files slightly later than programs do, so allow for that.
         bool free = f.useDone.wait_for(l, std::chrono::seconds(2), [&] {
             auto it = f.uses.find(e.info.id);
-            return it == f.uses.end() || it->second.alias == alias;
+            return it == f.uses.end() || sameForWindows(it->second.path, name);
         });
         if (!free) return STATUS_SHARING_VIOLATION;
         auto& u = f.uses[e.info.id];
-        u.alias = alias;
+        u.path = name;
         u.count++;
         h.useId = e.info.id;
     }
-    const std::u16string& name = alias.empty() ? proper : asked;
     auto* o = FspFileSystemGetOpenFileInfo(info);
     size_t n = name.size() * 2;
     if (n > o->NormalizedNameSize) return STATUS_OBJECT_NAME_INVALID;
@@ -388,7 +386,7 @@ NTSTATUS SetFileSize(FSP_FILE_SYSTEM* F, PVOID ctx, UINT64 size, BOOLEAN allocat
 NTSTATUS CanDelete(FSP_FILE_SYSTEM* F, PVOID ctx, PWSTR) {
     return guard([&] { fs(F).vol->checkDelete(handle(ctx).node); return STATUS_SUCCESS; });
 }
-NTSTATUS Rename(FSP_FILE_SYSTEM* F, PVOID ctx, PWSTR, PWSTR to, BOOLEAN replace) {
+NTSTATUS Rename(FSP_FILE_SYSTEM* F, PVOID ctx, PWSTR from, PWSTR to, BOOLEAN replace) {
     return guard([&]() -> NTSTATUS {
         std::wstring dir;
         std::u16string leaf;
@@ -398,12 +396,13 @@ NTSTATUS Rename(FSP_FILE_SYSTEM* F, PVOID ctx, PWSTR, PWSTR to, BOOLEAN replace)
         if (!up) return STATUS_OBJECT_PATH_NOT_FOUND;
         Handle& h = handle(ctx);
         fs(F).vol->rename(h.node, up->e.info.id, leaf, replace);
-        if (h.useId) {   // WinFsp now knows the file by its new name
-            auto e = fs(F).vol->entryOf(h.node);
-            std::u16string proper = (up->path.size() > 1 ? up->path : u"") + u"\\" + e.shown;
-            std::lock_guard l(fs(F).useLock);
-            fs(F).uses[h.useId].alias = sameForWindows(proper, view(to)) ? u"" : std::u16string(view(to));
-        }
+        // WinFsp now knows this item, and anything open inside it, by the new name.
+        std::u16string_view old = view(from);
+        std::lock_guard l(fs(F).useLock);
+        for (auto& [id, u] : fs(F).uses)
+            if (id == h.useId) u.path = view(to);
+            else if (u.path.size() > old.size() && u.path[old.size()] == u'\\' && sameForWindows(std::u16string_view(u.path).substr(0, old.size()), old))
+                u.path = std::u16string(view(to)) + u.path.substr(old.size());
         return STATUS_SUCCESS;
     });
 }
@@ -447,21 +446,25 @@ NTSTATUS GetReparsePoint(FSP_FILE_SYSTEM* F, PVOID ctx, PWSTR, PVOID buf, PSIZE_
     });
 }
 
-// The proper spelling of a path: as listed for what exists, composed for the rest.
+// The spelling to use for a path: the one in use if the file is open, else as listed for what
+// exists, and composed for the rest.
 std::u16string properPath(Fs& f, std::u16string_view p) {
     std::u16string out;
-    u32 folder = kRootId;
+    u32 folder = kRootId, last = 0;
     for (size_t a = 1; a < p.size();) {
         size_t b = std::min(p.find(u'\\', a), p.size());
         auto part = p.substr(a, b - a);
         std::optional<Entry> e;
         if (folder && !part.empty()) e = f.vol->lookup(folder, part);
-        folder = e && e->info.kind == Kind::Folder ? e->info.id : 0;
+        last = e ? e->info.id : 0;
+        folder = e && e->info.kind == Kind::Folder ? last : 0;
         out += u'\\';
         out += e ? e->shown : toWindows(toDisk(part));
         a = b + 1;
     }
-    return out;
+    std::lock_guard l(f.useLock);
+    auto it = f.uses.find(last);
+    return it == f.uses.end() ? out : it->second.path;
 }
 // Runs before WinFsp's own handling of every open and create. A name written with other but
 // equivalent accents is answered with a link to the proper one, so each file has one identity.

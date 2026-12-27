@@ -4,6 +4,7 @@
 #undef WIN32_NO_STATUS
 #include <sddl.h>
 #include <algorithm>
+#include <mutex>
 
 namespace hfs {
 namespace {
@@ -14,9 +15,14 @@ struct Fs {
     PSECURITY_DESCRIPTOR sd = nullptr;
     ULONG sdSize = 0;
     std::u16string label;
+    // Open files, by ID, with the spelling they were opened under (empty for the usual one).
+    struct Use { std::u16string alias; int count = 0; };
+    std::mutex useLock;
+    std::unordered_map<u32, Use> uses;
 };
 struct Handle {
     NodePtr node;
+    u32 useId = 0;             // key into Fs::uses, 0 for folders
     PVOID dirBuffer = nullptr;
 };
 Fs& fs(FSP_FILE_SYSTEM* f) { return *static_cast<Fs*>(f->UserContext); }
@@ -159,12 +165,40 @@ void splitPath(PCWSTR path, std::wstring& parent, std::u16string& name) {
     name = std::u16string(view(p.c_str() + s + 1));
     parent = s ? p.substr(0, s) : L"\\";
 }
-void normalized(FSP_FSCTL_FILE_INFO* info, const std::u16string& path) {
+bool sameForWindows(std::u16string_view a, std::u16string_view b) {
+    return CompareStringOrdinal(reinterpret_cast<PCWSTR>(a.data()), int(a.size()), reinterpret_cast<PCWSTR>(b.data()), int(b.size()), TRUE) == CSTR_EQUAL;
+}
+// Tells WinFsp the proper spelling of an opened path. WinFsp identifies files by that name and
+// only lets it differ in case from the request, but HFS+ also treats composed and decomposed
+// accents as equal. Such a request keeps its own spelling. Windows would then cache the file
+// separately under each one, so a file may only be open under one spelling at a time.
+NTSTATUS identify(Fs& f, Handle& h, const Entry& e, const std::u16string& proper, PCWSTR requested, FSP_FSCTL_FILE_INFO* info) {
+    std::u16string asked(view(requested)), alias;
+    if (!sameForWindows(proper, asked)) alias = asked;
+    if (e.info.kind != Kind::Folder) {
+        std::lock_guard l(f.useLock);
+        auto& u = f.uses[e.info.id];
+        if (u.count && u.alias != alias) return STATUS_SHARING_VIOLATION;
+        u.alias = alias;
+        u.count++;
+        h.useId = e.info.id;
+    }
+    const std::u16string& name = alias.empty() ? proper : asked;
     auto* o = FspFileSystemGetOpenFileInfo(info);
-    size_t n = path.size() * 2;
-    if (n > o->NormalizedNameSize) return;
-    std::memcpy(o->NormalizedName, path.data(), n);
+    size_t n = name.size() * 2;
+    if (n > o->NormalizedNameSize) return STATUS_OBJECT_NAME_INVALID;
+    std::memcpy(o->NormalizedName, name.data(), n);
     o->NormalizedNameSize = UINT16(n);
+    return STATUS_SUCCESS;
+}
+void discard(Fs& f, Handle* p) {
+    std::unique_ptr<Handle> h(p);
+    if (h->useId) {
+        std::lock_guard l(f.useLock);
+        auto it = f.uses.find(h->useId);
+        if (it != f.uses.end() && --it->second.count == 0) f.uses.erase(it);
+    }
+    f.vol->close(h->node);
 }
 
 NTSTATUS linkData(Fs& f, u32 id, PVOID buffer, PSIZE_T size) {
@@ -252,7 +286,8 @@ NTSTATUS Create(FSP_FILE_SYSTEM* F, PWSTR name, UINT32 options, UINT32, UINT32 a
         if (c.hidden || c.readOnly) f.vol->setInfo(h->node, c);
         fill(f, h->node, info);
         auto e = f.vol->entryOf(h->node);
-        normalized(info, (up->path.size() > 1 ? up->path : u"") + u"\\" + e.shown);
+        st = identify(f, *h, e, (up->path.size() > 1 ? up->path : u"") + u"\\" + e.shown, name, info);
+        if (!NT_SUCCESS(st)) { discard(f, h.release()); return st; }
         *ctx = h.release();
         return STATUS_SUCCESS;
     });
@@ -265,7 +300,8 @@ NTSTATUS Open(FSP_FILE_SYSTEM* F, PWSTR name, UINT32, UINT32, PVOID* ctx, FSP_FS
         auto h = std::make_unique<Handle>();
         h->node = fs(F).vol->open(r->e.info.id);
         fill(fs(F), r->e, info);
-        normalized(info, r->path);
+        st = identify(fs(F), *h, r->e, r->path, name, info);
+        if (!NT_SUCCESS(st)) { discard(fs(F), h.release()); return st; }
         *ctx = h.release();
         return STATUS_SUCCESS;
     });
@@ -293,9 +329,8 @@ VOID Cleanup(FSP_FILE_SYSTEM* F, PVOID ctx, PWSTR, ULONG flags) {
     if (flags & FspCleanupDelete) guard([&] { fs(F).vol->remove(handle(ctx).node); return STATUS_SUCCESS; });
 }
 VOID Close(FSP_FILE_SYSTEM* F, PVOID ctx) {
-    std::unique_ptr<Handle> h(static_cast<Handle*>(ctx));
-    FspFileSystemDeleteDirectoryBuffer(&h->dirBuffer);
-    guard([&] { fs(F).vol->close(h->node); return STATUS_SUCCESS; });
+    FspFileSystemDeleteDirectoryBuffer(&handle(ctx).dirBuffer);
+    guard([&] { discard(fs(F), static_cast<Handle*>(ctx)); return STATUS_SUCCESS; });
 }
 NTSTATUS Read(FSP_FILE_SYSTEM* F, PVOID ctx, PVOID buf, UINT64 off, ULONG len, PULONG got) {
     return guard([&]() -> NTSTATUS {
@@ -352,7 +387,14 @@ NTSTATUS Rename(FSP_FILE_SYSTEM* F, PVOID ctx, PWSTR, PWSTR to, BOOLEAN replace)
         NTSTATUS st;
         auto up = resolve(fs(F), dir.c_str(), st);
         if (!up) return STATUS_OBJECT_PATH_NOT_FOUND;
-        fs(F).vol->rename(handle(ctx).node, up->e.info.id, leaf, replace);
+        Handle& h = handle(ctx);
+        fs(F).vol->rename(h.node, up->e.info.id, leaf, replace);
+        if (h.useId) {   // WinFsp now knows the file by its new name
+            auto e = fs(F).vol->entryOf(h.node);
+            std::u16string proper = (up->path.size() > 1 ? up->path : u"") + u"\\" + e.shown;
+            std::lock_guard l(fs(F).useLock);
+            fs(F).uses[h.useId].alias = sameForWindows(proper, view(to)) ? u"" : std::u16string(view(to));
+        }
         return STATUS_SUCCESS;
     });
 }

@@ -4,6 +4,8 @@
 #undef WIN32_NO_STATUS
 #include <sddl.h>
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 
 namespace hfs {
@@ -18,6 +20,7 @@ struct Fs {
     // Open files, by ID, with the spelling they were opened under (empty for the usual one).
     struct Use { std::u16string alias; int count = 0; };
     std::mutex useLock;
+    std::condition_variable useDone;
     std::unordered_map<u32, Use> uses;
 };
 struct Handle {
@@ -170,15 +173,21 @@ bool sameForWindows(std::u16string_view a, std::u16string_view b) {
 }
 // Tells WinFsp the proper spelling of an opened path. WinFsp identifies files by that name and
 // only lets it differ in case from the request, but HFS+ also treats composed and decomposed
-// accents as equal. Such a request keeps its own spelling. Windows would then cache the file
-// separately under each one, so a file may only be open under one spelling at a time.
+// accents as equal. redirectSpelling() sends such requests to the proper name, so this handles
+// only what it cannot see, such as a file renamed to another spelling while open. Windows would
+// cache the file separately under each name, so it may only be open under one of them at a time.
 NTSTATUS identify(Fs& f, Handle& h, const Entry& e, const std::u16string& proper, PCWSTR requested, FSP_FSCTL_FILE_INFO* info) {
     std::u16string asked(view(requested)), alias;
     if (!sameForWindows(proper, asked)) alias = asked;
     if (e.info.kind != Kind::Folder) {
-        std::lock_guard l(f.useLock);
+        std::unique_lock l(f.useLock);
+        // Windows closes files slightly later than programs do, so allow for that.
+        bool free = f.useDone.wait_for(l, std::chrono::seconds(2), [&] {
+            auto it = f.uses.find(e.info.id);
+            return it == f.uses.end() || it->second.alias == alias;
+        });
+        if (!free) return STATUS_SHARING_VIOLATION;
         auto& u = f.uses[e.info.id];
-        if (u.count && u.alias != alias) return STATUS_SHARING_VIOLATION;
         u.alias = alias;
         u.count++;
         h.useId = e.info.id;
@@ -196,7 +205,7 @@ void discard(Fs& f, Handle* p) {
     if (h->useId) {
         std::lock_guard l(f.useLock);
         auto it = f.uses.find(h->useId);
-        if (it != f.uses.end() && --it->second.count == 0) f.uses.erase(it);
+        if (it != f.uses.end() && --it->second.count == 0) { f.uses.erase(it); f.useDone.notify_all(); }
     }
     f.vol->close(h->node);
 }
@@ -438,6 +447,51 @@ NTSTATUS GetReparsePoint(FSP_FILE_SYSTEM* F, PVOID ctx, PWSTR, PVOID buf, PSIZE_
     });
 }
 
+// The proper spelling of a path: as listed for what exists, composed for the rest.
+std::u16string properPath(Fs& f, std::u16string_view p) {
+    std::u16string out;
+    u32 folder = kRootId;
+    for (size_t a = 1; a < p.size();) {
+        size_t b = std::min(p.find(u'\\', a), p.size());
+        auto part = p.substr(a, b - a);
+        std::optional<Entry> e;
+        if (folder && !part.empty()) e = f.vol->lookup(folder, part);
+        folder = e && e->info.kind == Kind::Folder ? e->info.id : 0;
+        out += u'\\';
+        out += e ? e->shown : toWindows(toDisk(part));
+        a = b + 1;
+    }
+    return out;
+}
+// Runs before WinFsp's own handling of every open and create. A name written with other but
+// equivalent accents is answered with a link to the proper one, so each file has one identity.
+NTSTATUS redirectSpelling(FSP_FILE_SYSTEM* F, FSP_FSCTL_TRANSACT_REQ* q, FSP_FSCTL_TRANSACT_RSP* a) {
+    auto asked = view(reinterpret_cast<PCWSTR>(q->Buffer));
+    bool plain = std::all_of(asked.begin(), asked.end(), [](char16_t c) { return c < 0x80; });
+    if (!plain && !q->Req.Create.OpenTargetDirectory && !q->Req.Create.NamedStream) {
+        std::u16string proper;
+        NTSTATUS st = guard([&] { proper = properPath(fs(F), asked); return STATUS_SUCCESS; });
+        size_t n = proper.size() * 2, head = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer);
+        if (NT_SUCCESS(st) && n && n <= FSP_FSCTL_TRANSACT_PATH_SIZEMAX && !sameForWindows(proper, asked)) {
+            auto* d = reinterpret_cast<REPARSE_DATA_BUFFER*>(a->Buffer);
+            std::memset(d, 0, head);
+            d->ReparseTag = IO_REPARSE_TAG_SYMLINK;
+            d->ReparseDataLength = USHORT(head + 2 * n - FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer));
+            auto& l = d->SymbolicLinkReparseBuffer;
+            l.SubstituteNameLength = l.PrintNameLength = l.PrintNameOffset = USHORT(n);
+            l.Flags = 1;   // within this volume
+            std::memcpy(l.PathBuffer, proper.data(), n);
+            std::memcpy(reinterpret_cast<BYTE*>(l.PathBuffer) + n, proper.data(), n);
+            a->Size = UINT16(sizeof *a + head + 2 * n);
+            a->Rsp.Create.Reparse.Buffer.Offset = 0;
+            a->Rsp.Create.Reparse.Buffer.Size = UINT16(head + 2 * n);
+            a->IoStatus.Information = IO_REPARSE_TAG_SYMLINK;
+            return STATUS_REPARSE;
+        }
+    }
+    return FspFileSystemOpCreate(F, q, a);
+}
+
 const FSP_FILE_SYSTEM_INTERFACE kInterface = [] {
     FSP_FILE_SYSTEM_INTERFACE i{};
     i.GetVolumeInfo = GetVolumeInfo;
@@ -491,6 +545,7 @@ public:
         NTSTATUS st = FspFileSystemCreate(const_cast<PWSTR>(L"" FSP_FSCTL_DISK_DEVICE_NAME), &p, &kInterface, &f_);
         if (!NT_SUCCESS(st)) stop("WinFsp could not create the drive", st);
         f_->UserContext = &fs_;
+        FspFileSystemSetOperation(f_, FspFsctlTransactCreateKind, redirectSpelling);
         // The mount manager makes the letter visible to every program, not only elevated ones.
         std::wstring global = L"\\\\.\\" + drive;
         st = FspFileSystemSetMountPoint(f_, global.data());

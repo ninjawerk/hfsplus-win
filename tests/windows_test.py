@@ -5,6 +5,7 @@ it again to check everything, and writes a manifest for check_mac.py. "disk" att
 a virtual disk, so the raw-disk code runs as it would for a USB drive.
 """
 import concurrent.futures, ctypes, hashlib, mmap, os, random, shutil, struct, subprocess, sys, threading, time, traceback, unicodedata
+sys.stdout.reconfigure(encoding='utf-8', errors='backslashreplace')
 exe, image, manifest, how = sys.argv[1:5]
 image = os.path.abspath(image)
 R = 'R:\\'
@@ -83,10 +84,14 @@ def names():
     put('win\\\u00e5\u00e4\u00f6 \ud55c\uae00 \u1e69.txt', b'unicode')
     assert get('WIN\\\u00c5\u00c4\u00d6 \ud55c\uae00 \u1e68.TXT') == b'unicode'
     assert get('win\\a\u030aa\u0308o\u0308 \ud55c\uae00 \u1e69.txt') == b'unicode'
-    with open(R + 'win\\\u00e5\u00e4\u00f6 \ud55c\uae00 \u1e69.txt', 'rb'):
-        try: get('win\\a\u030aa\u0308o\u0308 \ud55c\uae00 \u1e69.txt')
-        except OSError: pass
-        else: raise AssertionError('one file open under two spellings')
+    # Both spellings reach one file, also while it is open
+    with open(R + 'win\\\u00e5\u00e4\u00f6 \ud55c\uae00 \u1e69.txt', 'r+b') as f:
+        f.write(b'UNI'); f.flush()
+        assert get('win\\a\u030aa\u0308o\u0308 \ud55c\uae00 \u1e69.txt') == b'UNIcode'
+        f.seek(0); f.write(b'uni')
+    os.mkdir(R + 'win\\de\u0301p'); put('win\\d\u00e9p\\in.txt', b'inside'); assert get('win\\de\u0301p\\in.txt') == b'inside'
+    os.rename(R + 'win\\d\u00e9p\\in.txt', R + 'win\\de\u0301p\\e\u0301.txt'); want['win\\d\u00e9p\\\u00e9.txt'] = want.pop('win\\d\u00e9p\\in.txt')
+    assert get('win\\d\u00e9p\\\u00e9.txt') == b'inside'
     # As unzipping an archive made on a Mac does
     with open(R + 'win\\re\u0301sume\u0301.txt', 'wb') as f: f.write(b'decomposed')
     os.utime(R + 'win\\re\u0301sume\u0301.txt', (1400000000, 1400000000))

@@ -1,0 +1,66 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+env:
+  WINFSP_URL: https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi
+jobs:
+  core:
+    name: Core on macOS, checked by Apple's fsck_hfs
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DSANITIZE=ON && cmake --build build -j4
+      - run: tests/run_mac.sh build
+      - name: Prepare volumes for the Windows job
+        run: |
+          mkdir fixtures
+          for k in image disk; do tests/make_image.sh fixtures/$k.img 262145 mbr -s -J -v Test; tests/mac_fixture.sh fixtures/$k.img; done
+          tests/fsck.sh fixtures/*.img
+      - uses: actions/upload-artifact@v4
+        with: { name: fixtures, path: fixtures, retention-days: 3 }
+  windows:
+    name: Windows ${{ matrix.arch }}
+    needs: core
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix: { arch: [x64, ARM64] }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install WinFsp
+        shell: pwsh
+        run: |
+          Invoke-WebRequest $env:WINFSP_URL -OutFile winfsp.msi
+          $s = Get-AuthenticodeSignature winfsp.msi
+          if ($s.Status -ne 'Valid') { throw "bad signature: $($s.Status)" }
+          $p = Start-Process msiexec -ArgumentList '/i winfsp.msi /qn ADDLOCAL=ALL' -Wait -PassThru
+          if ($p.ExitCode) { throw "installer failed: $($p.ExitCode)" }
+      - run: cmake -S . -B build -A ${{ matrix.arch }} && cmake --build build --config Release -j4
+      - uses: actions/upload-artifact@v4
+        with: { name: "hfsplus-${{ matrix.arch }}", path: build/Release/hfsplus.exe }
+      - uses: actions/download-artifact@v4
+        if: matrix.arch == 'x64'
+        with: { name: fixtures, path: fixtures }
+      - if: matrix.arch == 'x64'
+        run: python tests/windows_test.py build/Release/hfsplus.exe fixtures/image.img fixtures/image.txt image
+      - if: matrix.arch == 'x64'
+        run: python tests/windows_test.py build/Release/hfsplus.exe fixtures/disk.img fixtures/disk.txt disk
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'x64'
+        with: { name: from-windows, path: "fixtures/*.*", retention-days: 3 }
+  verify:
+    name: macOS checks what Windows wrote
+    needs: windows
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: from-windows, path: fixtures }
+      - run: tests/fsck.sh fixtures/image.img fixtures/disk.img
+      - run: for k in image disk; do python3 -I tests/check_mac.py fixtures/$k.img fixtures/$k.txt; done

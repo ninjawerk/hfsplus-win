@@ -1,6 +1,5 @@
 // hfsplus.exe: finds HFS+ disks and shows them as drive letters until told to stop.
 #define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
 #include <windows.h>
 #include <powrprof.h>
 #include <shellapi.h>
